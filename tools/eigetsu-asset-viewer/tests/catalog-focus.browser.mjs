@@ -12,7 +12,7 @@ import {g1m,g1t,g1tCollection} from "./fixtures.mjs";
 
 const assets = new Map([
   ["index.html", "text/html; charset=utf-8"], ["style.css", "text/css; charset=utf-8"],
-  ...["app.js", "formats.js", "renderer.js", "demo.js", "obj.js", "catalog.js",
+  ...["app.js", "formats.js", "renderer.js", "skeleton.js", "demo.js", "obj.js", "catalog.js",
     "fdata.js", "fdata-worker.js", "folder-store.js", "library-query.js"].map(name => [name, "text/javascript; charset=utf-8"]),
   ...["CormorantGaramond-Regular.ttf", "CormorantGaramond-Bold.ttf", "Inter-Regular.ttf", "Inter-Bold.ttf"]
     .map(name => ["fonts/" + name, "font/ttf"])
@@ -236,13 +236,17 @@ test("Catalog accepts pointer and keyboard input across viewport sizes", {timeou
     const gl=canvas.getContext("webgl2",{alpha:true,antialias:true});
     if(!gl){canvas.remove();return {supported:false};}
     try{
-      const [{ModelViewport},{demoModel}]=await Promise.all([import("./renderer.js"),import("./demo.js")]);
+      const [{ModelViewport},{demoModel},{parseG1M}]=await Promise.all([import("./renderer.js"),import("./demo.js"),import("./formats.js")]);
       const view=new ModelViewport(canvas),meshes=demoModel().submeshes;
       view.grid=false;view.setModel(meshes);
-      const read=()=>{
+      const capture=()=>{
         view.draw();
         const pixels=new Uint8Array(canvas.width*canvas.height*4);
         gl.readPixels(0,0,canvas.width,canvas.height,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
+        return pixels;
+      };
+      const read=()=>{
+        const pixels=capture();
         let opaque=0,checksum=0;
         for(let i=0;i<pixels.length;i+=4){
           if(pixels[i+3])opaque++;
@@ -256,19 +260,60 @@ test("Catalog accepts pointer and keyboard input across viewport sizes", {timeou
       view.wire=true;const wire=read();
       const selected=view.selectSubmesh(meshes[0].index),focused=read();
       const restored=view.selectSubmesh(-1);
+      const bytes=Uint8Array.from(atob("${g1m({blend:true,skeleton:2,palettes:[[0,1]],jointValue:3}).toString("base64")}"),c=>c.charCodeAt(0));
+      const model=parseG1M(bytes);
+      view.wire=false;view.setSkeleton(model.skeleton,model.palettes);view.setModel(model.submeshes);
+      const bind=read();
+      view.poseJoint(1,[0,0,Math.SQRT1_2,Math.SQRT1_2]);
+      const posed=read();
+      view.wire=true;view.poseJoint(1,null);const wireBind=read();
+      view.poseJoint(1,[0,0,Math.SQRT1_2,Math.SQRT1_2]);const wirePosed=read();
+      // Compare GPU skinning against a separately transformed static mesh.
+      const scaledBytes=Uint8Array.from(atob("${g1m({blend:true,skeleton:2,palettes:[[0,1]],jointValue:3,jointOverrides:{0:{scale:[2,1,1]}}}).toString("base64")}"),c=>c.charCodeAt(0));
+      const scaled=parseG1M(scaledBytes),mesh=scaled.submeshes[0];
+      for(let i=0;i<mesh.normals.length;i+=3)mesh.normals.set([1,0,0],i);
+      view.wire=false;view.setSkeleton(scaled.skeleton,scaled.palettes);view.setModel(scaled.submeshes);
+      view.poseJoint(1,[0,0,Math.sin(Math.PI/8),Math.cos(Math.PI/8)]);
+      const gpu=capture(),box=view.box,m=view.skinMatrixFor(mesh).subarray(16,32);
+      const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+      const dot=(a,b)=>a.reduce((s,x,i)=>s+x*b[i],0);
+      const a=[m[0],m[1],m[2]],b=[m[4],m[5],m[6]],c=[m[8],m[9],m[10]];
+      const cof=[cross(b,c),cross(c,a),cross(a,b)],det=dot(a,cof[0]);
+      const n=cof[0].map(x=>x/det),length=Math.hypot(...n),normal=n.map(x=>x/length);
+      const wrong=a.map(x=>x/Math.hypot(...a));
+      const normalDifference=Math.hypot(...normal.map((x,i)=>x-wrong[i]));
+      const positions=new Float32Array(mesh.positions.length),normals=new Float32Array(mesh.normals.length);
+      for(let i=0;i<positions.length;i+=3){
+        const p=mesh.positions.subarray(i,i+3);
+        for(let k=0;k<3;k++)positions[i+k]=m[k]*p[0]+m[4+k]*p[1]+m[8+k]*p[2]+m[12+k];
+        normals.set(normal,i);
+      }
+      view.setSkeleton(null,null);view.setModel([{...mesh,positions,normals,skin:null}]);view.box=box;
+      const reference=capture();
+      let difference=0,samples=0;
+      for(let i=0;i<gpu.length;i+=4)if(gpu[i+3]===255 && reference[i+3]===255){
+        difference+=Math.abs(gpu[i]-reference[i])+Math.abs(gpu[i+1]-reference[i+1])+Math.abs(gpu[i+2]-reference[i+2]);samples++;
+      }
+      const normalCheck={difference:samples?difference/(samples*3):Infinity,samples,normalDifference,error:gl.getError()};
       view.clearMeshes();
-      return {supported:true,demoLight,solid,wire,focused,selected,restored};
+      return {supported:true,demoLight,solid,wire,focused,selected,restored,bind,posed,wireBind,wirePosed,normalCheck};
     }finally{
       gl.getExtension("WEBGL_lose_context")?.loseContext();canvas.remove();
     }
   })()`);
   if(graphics.supported){
-    for(const frame of [graphics.demoLight,graphics.solid,graphics.wire,graphics.focused]){
+    for(const frame of [graphics.demoLight,graphics.solid,graphics.wire,graphics.focused,graphics.bind,graphics.posed,graphics.wireBind,graphics.wirePosed]){
       assert.ok(frame.opaque>0,"Expected visible geometry");
       assert.equal(frame.error,0,"WebGL draw error");
     }
     assert.notEqual(graphics.solid.checksum,graphics.wire.checksum,"Wireframe should change rendered pixels");
     assert.notEqual(graphics.demoLight.checksum,graphics.solid.checksum,"Synthetic lighting should change rendered pixels");
+    assert.notEqual(graphics.bind.checksum,graphics.posed.checksum,"Posing a joint should change rendered pixels");
+    assert.notEqual(graphics.wireBind.checksum,graphics.wirePosed.checksum,"Wireframe should follow the pose");
+    assert.ok(graphics.normalCheck.normalDifference>.2,"The fixture must distinguish inverse-transpose from direct normals");
+    assert.ok(graphics.normalCheck.samples>100,"Expected enough overlapping reference pixels");
+    assert.ok(graphics.normalCheck.difference<2,"Nonuniform skinning should match inverse-transpose reference: "+JSON.stringify(graphics.normalCheck));
+    assert.equal(graphics.normalCheck.error,0,"Nonuniform WebGL draw error");
     assert.equal(graphics.selected,true);assert.equal(graphics.restored,true);
   }else t.diagnostic("WebGL 2 unavailable; renderer unit tests cover draw submission.");
 

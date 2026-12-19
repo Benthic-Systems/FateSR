@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import {computeNormals} from "./formats.js";
+import {IDENTITY,multiply,computeWorlds,bindTransforms} from "./skeleton.js";
+export {computeWorlds} from "./skeleton.js";
+
+// Packed byte indices address palette slots 0, 3, ... 255.
+const MAX_BLEND_SLOTS=86;
 
 function shader(gl,type,source) {
   const s=gl.createShader(type);gl.shaderSource(s,source);gl.compileShader(s);
@@ -13,32 +18,52 @@ function program(gl,vs,fs) {
   return p;
 }
 const VERT = [
-  "#version 300 es","in vec3 aPosition; in vec3 aNormal; in vec2 aUV;",
-  "uniform mat4 uVP; uniform vec3 uCenter; uniform float uScale;",
-  "out vec3 vNormal; out vec2 vUV;",
-  "void main(){vNormal=aNormal;vUV=aUV;gl_Position=uVP*vec4((aPosition-uCenter)*uScale,1.0);}"
+  "#version 300 es","in vec3 aPosition; in vec3 aNormal; in vec2 aUV; in vec4 aJoints; in vec4 aWeights;",
+  "uniform mat4 uVP; uniform vec3 uCenter; uniform float uScale; uniform highp sampler2D uBones; uniform bool uSkinned;",
+  "out vec3 vNormal; out vec2 vUV; out vec3 vPosition;",
+  "mat4 bone(float slot){int i=int(slot+0.5);return mat4(texelFetch(uBones,ivec2(0,i),0),texelFetch(uBones,ivec2(1,i),0),texelFetch(uBones,ivec2(2,i),0),texelFetch(uBones,ivec2(3,i),0));}",
+  "vec3 skinNormal(mat3 m,vec3 n){",
+  "vec3 largest=max(max(abs(m[0]),abs(m[1])),abs(m[2]));float scale=max(max(largest.x,largest.y),largest.z);",
+  "if(!(scale>0.0) || isnan(scale) || isinf(scale))return n;m/=scale;",
+  // Cofactors give the inverse transpose up to a scalar. Keep the determinant
+  // sign for reflections and use the input normal for a singular blend.
+  "vec3 c0=cross(m[1],m[2]),c1=cross(m[2],m[0]),c2=cross(m[0],m[1]);",
+  "float det=dot(m[0],c0),volume=length(m[0])*length(m[1])*length(m[2]);",
+  "if(!(abs(det)>1e-6*volume))return n;",
+  "vec3 result=mat3(c0,c1,c2)*n*sign(det);",
+  "if(any(isnan(result)) || any(isinf(result)))return n;",
+  "float extent=max(max(abs(result.x),abs(result.y)),abs(result.z));",
+  "return extent>0.0?normalize(result/extent):n;}",
+  "void main(){vec4 position=vec4(aPosition,1.0);vec3 normal=aNormal;",
+  "if(uSkinned){mat4 skin=aWeights.x*bone(aJoints.x/3.0)+aWeights.y*bone(aJoints.y/3.0)+aWeights.z*bone(aJoints.z/3.0)+aWeights.w*bone(aJoints.w/3.0);position=skin*position;normal=skinNormal(mat3(skin),normal);}",
+  "vPosition=(position.xyz-uCenter)*uScale;vNormal=normal;vUV=aUV;gl_Position=uVP*vec4(vPosition,1.0);}"
 ].join("\n");
 const FRAG = [
   "#version 300 es","precision highp float;",
-  "in vec3 vNormal; in vec2 vUV; uniform vec4 uColor; uniform bool uFlat; uniform bool uTextured; uniform bool uDemo;",
+  "in vec3 vNormal; in vec2 vUV; in vec3 vPosition; uniform vec3 uEye; uniform vec4 uColor; uniform bool uFlat; uniform bool uTextured; uniform bool uDemo;",
   "uniform sampler2D uMap; out vec4 color;",
   "void main(){ if(uFlat){color=uColor;return;}",
   "vec4 base=uTextured?texture(uMap,vUV)*uColor:uColor;",
   "if(uTextured && base.a<0.1)discard;",
   "vec3 n=normalize(vNormal); if(!gl_FrontFacing)n=-n;",
-  "float l=0.34+0.49*max(dot(n,normalize(vec3(0.5,0.85,0.6))),0.0)+0.17*max(dot(n,normalize(vec3(-0.8,0.3,-0.6))),0.0);",
-  "if(uDemo)l=0.43+0.50*max(dot(n,normalize(vec3(0.5,0.85,0.6))),0.0)+0.22*max(dot(n,normalize(vec3(-0.8,0.3,-0.6))),0.0);",
-  "color=vec4(base.rgb*l,base.a);}"
+  "if(uDemo){float l=0.43+0.50*max(dot(n,normalize(vec3(0.5,0.85,0.6))),0.0)+0.22*max(dot(n,normalize(vec3(-0.8,0.3,-0.6))),0.0);color=vec4(base.rgb*l,base.a);return;}",
+  // Shade in linear space: the albedo is sRGB, the result is tonemapped back.
+  "vec3 albedo=pow(base.rgb,vec3(2.2));",
+  "vec3 keyDir=normalize(vec3(0.45,0.82,0.55)), fillDir=normalize(vec3(-0.65,0.3,-0.55));",
+  "vec3 viewDir=normalize(uEye-vPosition);",
+  "float key=max(dot(n,keyDir),0.0);",
+  "float fill=max(dot(n,fillDir),0.0);",
+  "float rim=pow(1.0-max(dot(n,viewDir),0.0),3.0);",
+  "vec3 ambient=mix(vec3(0.03,0.035,0.045),vec3(0.12,0.13,0.16),0.5+0.5*n.y);",
+  "vec3 light=ambient+vec3(1.0,0.97,0.92)*key*1.25+vec3(0.55,0.66,0.85)*fill*0.38+vec3(0.55,0.65,0.8)*rim*0.25;",
+  "vec3 spec=vec3(1.0)*pow(max(dot(n,normalize(keyDir+viewDir)),0.0),48.0)*0.25;",
+  "vec3 mapped=(albedo*light+spec)*1.15; mapped=mapped/(mapped+vec3(1.0)); mapped=pow(mapped,vec3(1.0/2.2));",
+  "color=vec4(mapped,base.a);}"
 ].join("\n");
 const sub=(a,b)=>a.map((x,i)=>x-b[i]);
 const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
 const norm=a=>{const l=Math.hypot(...a)||1;return a.map(x=>x/l);};
 const dot=(a,b)=>a.reduce((s,x,i)=>s+x*b[i],0);
-function multiply(a,b) {
-  const c=new Float32Array(16);
-  for(let j=0;j<4;j++)for(let i=0;i<4;i++)for(let k=0;k<4;k++)c[j*4+i]+=a[k*4+i]*b[j*4+k];
-  return c;
-}
 function perspective(aspect) {
   const f=1/Math.tan(Math.PI/8),n=.02,far=100;
   return new Float32Array([f/aspect,0,0,0, 0,f,0,0, 0,0,(far+n)/(n-far),-1, 0,0,2*far*n/(n-far),0]);
@@ -61,9 +86,12 @@ export class ModelViewport {
     if(!this.gl)throw new Error("WebGL 2 is unavailable in this browser.");
     const gl=this.gl;this.prog=program(gl,VERT,FRAG);this.meshes=[];this.grid=true;this.wire=false;
     this.selected=-1;this.texture=null;this.box={center:[0,0,0],scale:1};this.frame=0;
-    this.loc={};for(const key of ["uVP","uCenter","uScale","uColor","uFlat","uTextured","uDemo","uMap"])
+    this.loc={};for(const key of ["uVP","uCenter","uScale","uEye","uDemo","uColor","uFlat","uTextured","uMap","uBones","uSkinned"])
       this.loc[key]=gl.getUniformLocation(this.prog,key);
     this.attrs=["aPosition","aNormal","aUV"].map(x=>gl.getAttribLocation(this.prog,x));
+    this.skinAttrs=["aJoints","aWeights"].map(x=>gl.getAttribLocation(this.prog,x));
+    this.boneTexture=null;this.skeleton=null;this.palettes=null;this.pose=new Map();
+    this.bindWorlds=null;this.invBind=null;this.skinWorlds=null;this.skinMatrixCache=new Map();
     this.gridMesh=this.makeGrid();this.reset();this.bind();
     new ResizeObserver(()=>this.request()).observe(canvas);
   }
@@ -78,8 +106,16 @@ export class ModelViewport {
       this.buffer(gl.ARRAY_BUFFER,m.uvs||new Float32Array(m.positions.length/3*2))];
     for(let i=0;i<3;i++){gl.bindBuffer(gl.ARRAY_BUFFER,bufs[i]);gl.enableVertexAttribArray(this.attrs[i]);gl.vertexAttribPointer(this.attrs[i],i===2?2:3,gl.FLOAT,false,0,0);}
     const ib=this.buffer(gl.ELEMENT_ARRAY_BUFFER,m.indices);
+    let skinned=false;
+    if(m.skin?.joints && m.skin?.weights) {
+      const jointBuffer=this.buffer(gl.ARRAY_BUFFER,m.skin.joints);bufs.push(jointBuffer);
+      gl.bindBuffer(gl.ARRAY_BUFFER,jointBuffer);gl.enableVertexAttribArray(this.skinAttrs[0]);gl.vertexAttribPointer(this.skinAttrs[0],4,gl.UNSIGNED_BYTE,false,0,0);
+      const weightBuffer=this.buffer(gl.ARRAY_BUFFER,m.skin.weights);bufs.push(weightBuffer);
+      gl.bindBuffer(gl.ARRAY_BUFFER,weightBuffer);gl.enableVertexAttribArray(this.skinAttrs[1]);gl.vertexAttribPointer(this.skinAttrs[1],4,gl.FLOAT,false,0,0);
+      skinned=true;
+    }
     gl.bindVertexArray(null);
-    return {vao,bufs,ib,lb:null,indices:m.indices,count:m.indices.length,color:m.color||[.72,.78,.82,1],index:m.index,hasUV:m.hasUV};
+    return {vao,bufs,ib,lb:null,indices:m.indices,count:m.indices.length,color:m.color||[.72,.78,.82,1],index:m.index,hasUV:m.hasUV,skinned,material:m.material,paletteIndex:m.paletteIndex};
   }
   wireBuffer(m) {
     if(m.lb)return;
@@ -108,6 +144,47 @@ export class ModelViewport {
     catch(e){this.clearMeshes();throw e;}
     this.modelMeshes=meshes;this.fullBox=bounds(meshes);this.box=this.fullBox;
     this.meshBounds=new Map();this.selected=-1;this.demoFrame=demo;this.reset();
+  }
+  // Bind-pose skeleton from G1MS plus the joint palettes. Pose overrides are
+  // local rotations keyed by local joint index; the inverse bind matrices come
+  // from the bind pose, so an unposed skeleton produces identity skin matrices.
+  setSkeleton(skeleton,palettes) {
+    this.skeleton=null;this.palettes=null;this.pose=new Map();
+    this.bindWorlds=null;this.invBind=null;this.skinWorlds=null;this.skinMatrixCache=new Map();
+    if(skeleton) {
+      let bind;
+      try {bind=bindTransforms(skeleton.joints);}
+      catch {this.request();return false;}
+      this.skeleton=skeleton;this.palettes=palettes??null;
+      this.bindWorlds=bind.worlds;this.invBind=bind.inverses;this.skinWorlds=bind.worlds;
+    }
+    this.request();return true;
+  }
+  poseJoint(index,rotation) {
+    if(!this.skeleton)return false;
+    if(rotation)this.pose.set(index,rotation);else this.pose.delete(index);
+    this.skinWorlds=computeWorlds(this.skeleton.joints,this.pose);
+    this.skinMatrixCache.clear();
+    this.request();return true;
+  }
+  // The submesh selects a palette by index. Palette joints index local
+  // G1MS joint records for the single supported skeleton.
+  paletteEntries(mesh) {
+    return this.palettes?.[mesh.paletteIndex]??[];
+  }
+  // One mat4 per palette slot: animated world * inverse bind.
+  skinMatrixFor(mesh) {
+    const worlds=this.skinWorlds??this.bindWorlds, entries=this.paletteEntries(mesh);
+    const cached=this.skinMatrixCache.get(mesh.paletteIndex);
+    if(cached)return cached;
+    const count=Math.min(entries.length,MAX_BLEND_SLOTS),data=new Float32Array(count*16);
+    for(let slot=0;slot<count;slot++){
+      const entry=entries[slot];
+      const local=entry.joint;
+      data.set(multiply(worlds?.[local]??IDENTITY,this.invBind?.[local]??IDENTITY),slot*16);
+    }
+    if(count)this.skinMatrixCache.set(mesh.paletteIndex,data);
+    return data;
   }
   selectSubmesh(index) {
     if(!Number.isInteger(index)||!this.modelMeshes)return false;
@@ -150,19 +227,41 @@ export class ModelViewport {
     const cp=Math.cos(this.pitch),eye=[this.pan[0]+distance*Math.sin(this.yaw)*cp,
       this.pan[1]+distance*Math.sin(this.pitch),this.pan[2]+distance*Math.cos(this.yaw)*cp];
     const vp=multiply(perspective(w/h),lookAt(eye,this.pan)),l=this.loc;
-    gl.uniformMatrix4fv(l.uVP,false,vp);gl.uniform1i(l.uMap,0);gl.uniform1i(l.uDemo,this.demoFrame?1:0);
+    gl.uniformMatrix4fv(l.uVP,false,vp);gl.uniform1i(l.uMap,0);gl.uniform3fv(l.uEye,eye);gl.uniform1i(l.uDemo,this.demoFrame?1:0);
     if(this.grid) {
       gl.uniform3f(l.uCenter,0,0,0);gl.uniform1f(l.uScale,1);gl.uniform1i(l.uFlat,1);gl.uniform1i(l.uTextured,0);
+      gl.uniform1i(l.uSkinned,0);
       if(this.demoFrame)gl.uniform4f(l.uColor,.22,.27,.35,1);else gl.uniform4f(l.uColor,.29,.35,.46,1);
       gl.bindVertexArray(this.gridMesh.vao);gl.drawArrays(gl.LINES,0,this.gridMesh.count);
     }
     gl.uniform3fv(l.uCenter,this.box.center);gl.uniform1f(l.uScale,this.box.scale);
+    let maxBoneRows=null,uploadedPalette=null;
     for(const m of this.meshes) {
       if(this.selected>=0 && m.index!==this.selected)continue;
       gl.bindVertexArray(m.vao);gl.uniform1i(l.uFlat,this.wire?1:0);
       const textured=!this.wire&&!!this.texture&&!!m.hasUV;
       gl.uniform1i(l.uTextured,textured?1:0);
       gl.uniform4fv(l.uColor,this.wire?[.73,.63,.73,1]:textured?[1,1,1,1]:m.color);
+      const skinned=m.skinned&&this.skeleton;
+      let applied=false;
+      if(skinned) {
+        const rows=Math.min(this.paletteEntries(m).length,MAX_BLEND_SLOTS);
+        maxBoneRows??=gl.getParameter(gl.MAX_TEXTURE_SIZE);
+        if(rows>0 && rows<=maxBoneRows) {
+          if(uploadedPalette!==m.paletteIndex) {
+            const matrices=this.skinMatrixFor(m);
+            if(!this.boneTexture)this.boneTexture=gl.createTexture();
+            gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,this.boneTexture);
+            gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA32F,4,rows,0,gl.RGBA,gl.FLOAT,matrices);
+            gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
+            gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
+            gl.activeTexture(gl.TEXTURE0);uploadedPalette=m.paletteIndex;
+          }
+          gl.uniform1i(l.uBones,1);gl.activeTexture(gl.TEXTURE0);
+          applied=true;
+        }
+      }
+      gl.uniform1i(l.uSkinned,applied?1:0);
       if(this.wire)this.wireBuffer(m);
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,this.wire?m.lb:m.ib);
       gl.drawElements(this.wire?gl.LINES:gl.TRIANGLES,this.wire?m.lineCount:m.count,gl.UNSIGNED_INT,0);

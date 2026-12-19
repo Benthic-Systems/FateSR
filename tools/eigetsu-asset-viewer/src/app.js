@@ -598,13 +598,15 @@ function showModel(item){
   select.value="-1";$("wire").checked=false;surfaceOptions();
   try{
     const vp=ensureViewport();vp.wire=false;vp.grid=true;$("grid-button").setAttribute("aria-pressed","true");
+    const hasSkin=!item.demo && !!model.skeleton && meshes.some(m=>m.skin?.joints && m.skin?.weights);
+    vp.setSkeleton(hasSkin?model.skeleton:null,hasSkin?model.palettes:null);
     vp.setModel(meshes,{demo:!!item.demo});vp.setTexture(null);applySurface();vp.request();
   }catch(e){viewError(e.message);}
   if(model.warnings?.length)notice(model.warnings.slice(0,3).join(" ") +(model.warnings.length>3?" Additional submeshes were skipped.":""));
   if(!item.demo){
     const matches=matchCatalog(catalogEntries(),item.sha256);
     const labels=matches.length?" Catalog match: "+matches.map(e=>e.name+" ("+(e.status==="personal"?"personal label":"unverified reference")+")").join("; ")+".":"";
-    notice((model.warnings?.length?model.warnings.slice(0,2).join(" ")+" ":"")+"Static raw geometry preview. Skinning, animation, cloth and automatic materials are not applied."+labels);
+    notice((model.warnings?.length?model.warnings.slice(0,2).join(" ")+" ":"")+(meshes.some(m=>m.skin?.joints && m.skin?.weights) && model.skeleton ? "Bind-pose skinning preview. " : "Static raw geometry preview. ")+"Animation, cloth and automatic materials are not applied."+labels);
   }
 }
 function drawTexture(item,index){
