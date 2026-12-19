@@ -80,6 +80,12 @@ function invertAffine(m) {
     -(r00*tx + r10*ty + r20*tz), -(r01*tx + r11*ty + r21*tz), -(r02*tx + r12*ty + r22*tz), 1
   ]);
 }
+// A pose value is either a rotation quaternion (legacy) or a partial
+// {rotation, translation, scale} override; missing parts keep the bind pose.
+function poseOverride(value) {
+  if (!value) return null;
+  return Array.isArray(value) || ArrayBuffer.isView(value) ? {rotation: value} : value;
+}
 // Parent-first world transforms. Joints are not guaranteed to be stored in
 // topological order, and a parent cycle must not hang the viewer.
 export function computeWorlds(joints, pose = new Map()) {
@@ -89,8 +95,9 @@ export function computeWorlds(joints, pose = new Map()) {
     if (worlds[index]) return worlds[index];
     if (active.has(index)) return IDENTITY;
     active.add(index);
-    const joint = joints[index];
-    const local = trs(joint.translation, pose.get(index) ?? joint.rotation, joint.scale);
+    const joint = joints[index], override = poseOverride(pose.get(index));
+    const local = trs(override?.translation ?? joint.translation, override?.rotation ?? joint.rotation,
+      override?.scale ?? joint.scale);
     const parent = visit(joint.parent);
     active.delete(index);
     return worlds[index] = multiply(parent, local);

@@ -6,7 +6,7 @@ import path from "node:path";
 
 const dist=path.join(path.dirname(fileURLToPath(import.meta.url)),"dist");
 const types=new Map([["index.html","text/html; charset=utf-8"],["style.css","text/css; charset=utf-8"],
-  ...["app.js","formats.js","renderer.js","demo.js","obj.js","catalog.js","fdata.js","fdata-worker.js","folder-store.js"].map(n=>[n,"text/javascript; charset=utf-8"]),
+  ...["app.js","formats.js","g2a.js","renderer.js","demo.js","obj.js","catalog.js","fdata.js","fdata-worker.js","folder-store.js"].map(n=>[n,"text/javascript; charset=utf-8"]),
   ...["FData-GPL-3.0.txt","third-party-notices.txt","LICENSE.txt"].map(n=>[n,"text/plain; charset=utf-8"]),
   ["eigetsu-source.zip","application/zip"],
   ...["CormorantGaramond-Regular.ttf","CormorantGaramond-Bold.ttf","Inter-Regular.ttf","Inter-Bold.ttf"].map(n=>["fonts/"+n,"font/ttf"]),
